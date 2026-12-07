@@ -45,9 +45,9 @@ shorts.py render     <lote.yml> --incluir-verificar     # también los no public
 ```yaml
 tipo: lote_cortes
 episodio: ep02-2026-09-19
-audio: audio/directo.m4a          # rutas relativas al lote
+audio: audio/directo.m4a          # rutas relativas al lote; $VARIABLES del entorno ($VIDEOS_DIR/…) se expanden
 video: audio/directo.mp4          # solo para «reencuadre»
-imagen: /ruta/al/retrato.png      # para «audiograma» (mejor con fondo transparente)
+imagen: perfil                    # para «audiograma»: el retrato del perfil de marca, o una ruta (PNG transparente)
 salida: audio/cortes
 marca: {programa: "…", emisora: "…", voz: {nombre: "…", cargo: "…"}}
 correcciones: {apeyido: Apellido}      # lo que Whisper escribe mal
@@ -56,6 +56,11 @@ cortes:
   - {id: E2-2, entra: "11:18", sale: "12:29", formato: audiograma, estado: publicable,
      titulo: "…", rotulo: "…"}
 ```
+
+`imagen: perfil` (en el lote o en un corte) toma el retrato del titular del **perfil de marca**:
+el recorte `recorte-titular.png` de la carpeta de retratos, junto al `perfil.json` al que apunta `IDENTIDAD_PERFIL` (la convención de
+`unancha/perfil.ejemplo/README.md`). Así el lote no cita la ruta del despacho; sin `IDENTIDAD_PERFIL`, `shorts.py`
+se detiene y lo dice. `shorts.py plan` muestra qué imagen resolvió y si existe.
 
 ## Estructura
 

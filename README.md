@@ -8,7 +8,7 @@ módulos que funcionan solos o dentro de una plataforma que los monte.
 **Recorrido interactivo:** <https://achalmed.github.io/ruray/> (el código del sitio está en [`sitio/`](sitio/)).
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -e '.[pruebas]'   # requiere tiqsi
+/usr/bin/python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -e '.[pruebas]'   # requiere tiqsi
 .venv/bin/python -m pytest -q
 ```
 

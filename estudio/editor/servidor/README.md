@@ -53,7 +53,7 @@ Qillqa: `python3 servidor.py`.
 | `/api/proyecto(s)-foto` | GET/POST | Guardar/listar/cargar proyectos con capas del editor de fotos (`foto.html`, JSON de miniPaint) en `rutas.proyectos_foto`. |
 | `/api/logos` | GET | **Alias anterior** de `/api/design` → `marca.logos` (la misma lista, en la forma `[{name, url}]`); se conserva para clientes viejos. Código nuevo: `marca.logos`. |
 | `/api/almacen` | GET | Todo el estado durable de los editores en una lectura: `{ok, claves:{clave:datos}}`. |
-| `/api/almacen` | POST | Guarda estado en disco (`estado-editor/<clave>.json`): `{clave,datos}` · `{claves:{…}}` (varias) · `{clave,borrar:true}`. Escritura **atómica**; responde **500** si algo no llegó al disco (nunca finge éxito). |
+| `/api/almacen` | POST | Guarda estado en disco (`estado-editor/<clave>.json`): `{clave,datos}` · `{claves:{…}}` (varias) · `{clave,borrar:true}`. Escritura **atómica**; responde **500** si algo no llegó al disco (nunca finge éxito). Con `fusion:{clave:{por,borradas}}` esa lista se **fusiona** por id con la guardada (lo ajeno se conserva, gana lo cambiado después, lo borrado queda como lápida) y vuelve unida en `fusionadas`. |
 | `/api/analizar-foto` | POST | `{origen\|dataURL}` → veredicto de calidad (`etiqueta`, `motivo`, `necesita`, resolución, ruido, blockiness). |
 | `/api/mejorar-foto` | POST | `{origen\|dataURL, nivel, nitidez, ruido, claridad, contraste, color, luz, resolucion}` → realza la foto con el motor `mejorar_foto.py` (subproceso) y devuelve la **URL cacheada** (`/exports/mejoradas/…`). **NO destructivo**: la original no se toca. |
 | (resto) | GET | Estáticos del editor (`editor.html`, `media.html`, `imgbank.js`…). |

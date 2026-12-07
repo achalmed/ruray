@@ -355,25 +355,10 @@ def _guardar_proyecto(carpeta: str, cuerpo: dict) -> tuple[dict, int]:
 
 
 def _guardar_almacen(cuerpo: dict) -> tuple[dict, int]:
-    """{clave, datos} | {claves: {…}} | {clave, borrar: true}. 500 si ALGO no llegó al disco: el editor nunca da por
-    guardado lo que no se guardó."""
-    srv = servidor()
-    if cuerpo.get("borrar") and "clave" in cuerpo:
-        ok = srv.almacen_borrar(cuerpo.get("clave"))
-        return {"ok": ok, "borrada": cuerpo.get("clave")}, 200 if ok else 500
-    if isinstance(cuerpo.get("claves"), dict):
-        pares = cuerpo["claves"]
-    elif "clave" in cuerpo:
-        pares = {cuerpo.get("clave"): cuerpo.get("datos")}
-    else:
-        return {"ok": False, "error": "Falta 'clave' o 'claves'"}, 400
-    guardadas, fallidas = [], []
-    for clave, datos in pares.items():
-        (guardadas if srv.almacen_guardar(clave, datos) else fallidas).append(clave)
-    if fallidas:
-        return {"ok": False, "guardadas": guardadas, "fallidas": fallidas,
-                "error": "No se pudo guardar: %s" % ", ".join(map(str, fallidas))}, 500
-    return {"ok": True, "guardadas": guardadas}, 200
+    """{clave, datos} | {claves: {…}} | {clave, borrar: true}, y `fusion` para las listas que se fusionan por id
+    (`almacen_post` del servidor del estudio, el mismo camino suelto o montado). 500 si ALGO no llegó al disco: el
+    editor nunca da por guardado lo que no se guardó."""
+    return servidor().almacen_post(cuerpo)
 
 
 def _exportar_foto(cuerpo: dict) -> tuple[dict, int]:
@@ -450,12 +435,18 @@ def _fuentes() -> dict:
 COMUNES = frozenset({
     "GET api/health", "GET api/design", "GET api/logos", "GET api/fuentes", "GET api/media", "GET api/almacen",
     "POST api/almacen", "POST api/subir",
+    # Cambios en vivo (2026-11-29): preguntar «¿cambió algo?» sin traerse el almacén, que pesa
+    # decenas de MB porque las fotos viajan incrustadas en cada pieza. El editor pregunta por la
+    # versión y, si cambió la edición que tiene abierta, se trae ESA y nada más.
+    "GET api/almacen-version", "GET api/almacen-indice", "GET api/almacen-edicion",
     "GET miniatura/", "GET banco/", "GET plantillas/", "GET fuentes/", "GET fuentes-sistema/", "GET logo/",
     "GET exports/", "GET redes/", "GET transmisiones/", "GET mediateca/",
+    # «Recientes» de Prensa (2026-11-21): lo último de los tres editores y la miniatura de cada edición de piezas.
+    "GET api/recientes", "POST api/miniatura-edicion", "GET edicion-mini/",
 })
 
 # Las rutas POST que reciben JSON (el resto, /api/subir, un cuerpo binario).
-_POST_JSON = {"api/almacen", "api/exportar-foto", "api/proyecto-foto", "api/proyecto-media", "api/analizar-foto",
+_POST_JSON = {"api/almacen", "api/miniatura-edicion", "api/exportar-foto", "api/proyecto-foto", "api/proyecto-media", "api/analizar-foto",
               "api/mejorar-foto", "api/fototeca-pieza", "api/imagenes", "api/exportar-video", "api/exportar-proyecto-video",
               "api/subtitular-video", "api/plan-video", "api/fototeca-video"}
 
@@ -573,7 +564,92 @@ def _estatico(editor: Editor, ruta: str, peticion: Request) -> Response:
 
 
 _CARPETAS = ("miniatura/", "banco/", "plantillas/", "fuentes/", "fuentes-sistema/", "logo/", "exports/", "redes/",
-             "transmisiones/", "mediateca/")
+             "transmisiones/", "mediateca/", "edicion-mini/")
+
+# ---- «Recientes» (2026-11-21): lo último trabajado en los editores, sin bajar el almacén entero (12 MB) ----
+CLAVE_EDICIONES = "identidad_editor_ediciones_v1"
+_ID_EDICION = re.compile(r"^[A-Za-z0-9_.\-]{1,80}$")
+MAX_MINIATURA = 400 * 1024
+
+
+def _dir_minis() -> str:
+    """Las miniaturas de las ediciones de piezas: junto al almacén, en su subcarpeta (el almacén solo lee *.json)."""
+    return os.path.join(servidor().DIR_ALMACEN, "miniaturas")
+
+
+def _ms(v) -> float:
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _recientes(limite: int = 60) -> dict:
+    """{ediciones, fotos, medios, videos}, cada lista de la más reciente a la más vieja.
+
+    Ediciones del editor de piezas sin sus objetos: id, nombre, fecha (la mayor de `mod` y `fecha`, en ms), páginas,
+    tamaño de la primera y la URL de su miniatura si el editor ya la guardó. Las archivadas no salen. Proyectos de
+    fotos (Tullpu), de formatos y marcos (Tullpu) y de video (Kuyuy, prefijo `video-` en la misma carpeta): nombre y
+    fecha del archivo."""
+    srv = servidor()
+    ruta = srv._almacen_path(CLAVE_EDICIONES)
+    doc = srv._almacen_doc(ruta) if ruta else {}
+    ediciones = []
+    for e in doc.get("datos") or []:
+        if not isinstance(e, dict) or e.get("archivado"):
+            continue
+        i = str(e.get("id") or "")
+        paginas = e.get("paginas") if isinstance(e.get("paginas"), list) else []
+        primera = paginas[0].get("doc") if paginas and isinstance(paginas[0], dict) else None
+        primera = primera if isinstance(primera, dict) else {}
+        mini = os.path.join(_dir_minis(), i + ".jpg")
+        ediciones.append({
+            "id": i, "nombre": e.get("nombre") or "Edición", "fecha": max(_ms(e.get("mod")), _ms(e.get("fecha"))),
+            "paginas": len(paginas), "w": primera.get("w"), "h": primera.get("h"), "favorito": bool(e.get("favorito")),
+            "mini": ("edicion-mini/%s.jpg?v=%d" % (quote(i), int(os.path.getmtime(mini))))
+            if _ID_EDICION.match(i) and os.path.isfile(mini) else "",
+        })
+    ediciones.sort(key=lambda x: x["fecha"], reverse=True)
+
+    def proyectos(carpeta: str, cual) -> list:
+        salida = []
+        if os.path.isdir(carpeta):
+            for n in os.listdir(carpeta):
+                if n.endswith(".json") and cual(n):
+                    salida.append({"nombre": n[:-5], "fecha": os.path.getmtime(os.path.join(carpeta, n)) * 1000})
+        return sorted(salida, key=lambda x: x["fecha"], reverse=True)[:limite]
+
+    return {"ok": True, "ediciones": ediciones[:limite],
+            "fotos": proyectos(srv.DIR_PROYECTOS_FOTO, lambda n: True),
+            "medios": proyectos(srv.DIR_PROYECTOS, lambda n: not n.startswith("video-")),
+            "videos": proyectos(srv.DIR_PROYECTOS, lambda n: n.startswith("video-"))}
+
+
+def _guardar_miniatura(cuerpo: dict) -> tuple[dict, int]:
+    """{id, dataURL}: la miniatura JPEG (≤ 400 KB) de una edición del editor de piezas, para «Recientes»."""
+    i = str(cuerpo.get("id") or "")
+    if not _ID_EDICION.match(i):
+        return {"ok": False, "error": "id de edición no válido"}, 400
+    dato = str(cuerpo.get("dataURL") or "")
+    if not dato.startswith("data:image/jpeg;base64,"):
+        return {"ok": False, "error": "Se espera una imagen JPEG en data URL"}, 400
+    try:
+        img = base64.b64decode(dato.split(",", 1)[1], validate=True)
+    except ValueError:
+        return {"ok": False, "error": "base64 no válido"}, 400
+    if not img.startswith(b"\xff\xd8") or len(img) > MAX_MINIATURA:
+        return {"ok": False, "error": "La miniatura no es JPEG o pasa de 400 KB"}, 400
+    carpeta = _dir_minis()
+    os.makedirs(carpeta, exist_ok=True)
+    destino = os.path.join(carpeta, i + ".jpg")
+    tmp = destino + ".tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(img)
+        os.replace(tmp, destino)
+    except OSError as e:
+        return {"ok": False, "error": "No se pudo guardar: %s" % e}, 500
+    return {"ok": True, "mini": "edicion-mini/%s.jpg" % quote(i)}, 200
 
 
 async def _get(editor: Editor, ruta: str, peticion: Request) -> Response:
@@ -607,6 +683,31 @@ async def _get(editor: Editor, ruta: str, peticion: Request) -> Response:
         return _json(em.fusionar(await _en_hilo(p, srv.listar_media), await em.fotos_selector(p)))
     if ruta == "api/almacen":
         return _json({"ok": True, "claves": await _en_hilo(p, srv.almacen_leer_todo)})
+    if ruta == "api/almacen-version":
+        # ¿cambió algo? Entre escrituras es un stat() con caché: se puede preguntar a menudo.
+        clave = q.get("clave", "")
+        v = await _en_hilo(p, srv.almacen_version, clave)
+        if v is None:
+            return _error("clave no válida", 400)
+        return _json({"ok": True, "clave": clave, **v})
+    if ruta == "api/almacen-indice":
+        # La lista SIN las páginas: lo que pinta «Mis ediciones», unos kB en vez de decenas de MB.
+        clave = q.get("clave", "")
+        if srv._almacen_path(clave) is None:
+            return _error("clave no válida", 400)
+        return _json({"ok": True, "clave": clave,
+                      "ediciones": await _en_hilo(p, srv.almacen_indice, clave)})
+    if ruta == "api/almacen-edicion":
+        # UNA edición entera: lo único que hay que traerse cuando otra persona toca la pieza abierta.
+        clave, ident = q.get("clave", ""), q.get("id", "")
+        if srv._almacen_path(clave) is None:
+            return _error("clave no válida", 400)
+        e = await _en_hilo(p, srv.almacen_edicion, clave, ident)
+        if e is None:
+            return _error("no está esa edición", 404)
+        return _json({"ok": True, "clave": clave, "edicion": e})
+    if ruta == "api/recientes":
+        return _json(await _en_hilo(p, _recientes))
     if ruta == "api/video-config":
         return _json(await _en_hilo(p, srv.api_video_config))
     if ruta == "api/trabajo":
@@ -643,7 +744,7 @@ async def _get(editor: Editor, ruta: str, peticion: Request) -> Response:
         return await asyncio.to_thread(_fuente_sistema, rel.split("/", 1)[0])
     base = {"banco/": srv.DIR_BANCO, "plantillas/": srv.DIR_PLANTILLAS, "fuentes/": srv.DIR_FUENTES,
             "logo/": srv.DIR_LOGOS, "exports/": srv.DIR_EXPORTS, "redes/": srv.DIR_REDES,
-            "transmisiones/": srv.DIR_TRANSMISIONES}.get(carpeta)
+            "transmisiones/": srv.DIR_TRANSMISIONES, "edicion-mini/": _dir_minis()}.get(carpeta)
     return _servir_desde(base, rel) if base else _error("No encontrado", 404)
 
 
@@ -833,7 +934,7 @@ async def _post(editor: Editor, ruta: str, peticion: Request, sesion: dict) -> R
         return _error("Sin Mediateca: la pieza se descarga o se guarda en la salida.", 404)
     if ruta == "api/imagenes":
         return await _imagen_subida(editor, cuerpo, sesion)
-    funcion = {"api/almacen": _guardar_almacen, "api/exportar-foto": _exportar_foto, "api/analizar-foto": _analizar,
+    funcion = {"api/almacen": _guardar_almacen, "api/miniatura-edicion": _guardar_miniatura, "api/exportar-foto": _exportar_foto, "api/analizar-foto": _analizar,
                "api/mejorar-foto": _mejorar}.get(ruta)
     if ruta == "api/proyecto-foto":
         datos, codigo = await _en_hilo(editor.prefijo, _guardar_proyecto, srv.DIR_PROYECTOS_FOTO, cuerpo)

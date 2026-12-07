@@ -1,5 +1,6 @@
 # Las versiones de Qillqa (backend/requirements.txt): la plataforma corre en un solo proceso y Ruray se prueba con lo
-# mismo. Entorno: python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -e ../tiqsi -e '.[pruebas]'
+# mismo. Entorno: /usr/bin/python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -e ../tiqsi -e '.[pruebas]'
+# El venv graba la ruta absoluta del intérprete: el `python3` del PATH lo ataría a lo que haya delante (normativa 5.6).
 fastapi==0.136.3
 starlette==1.9.0
 pydantic-settings==2.5.2

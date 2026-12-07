@@ -48,6 +48,8 @@ Almacén durable de estado (ambos editores) — reemplaza a localStorage como
 FUENTE DE VERDAD (permanente, sobrevive a cerrar el navegador/limpiar su caché):
   GET  /api/almacen          -> {ok, claves:{clave:datos,...}} todo el estado
   POST /api/almacen          -> guarda {clave,datos} | {claves:{...}} | {clave,borrar:true}
+                                + fusion:{clave:{por,borradas}}: listas que se fusionan por id
+                                con lo guardado (lápidas para lo borrado), no se reemplazan
                                 (responde 500 si algo no se pudo escribir en disco)
 
 Mejora automática de fotos (motor mejorar_foto.py como subproceso; NO destructivo):
@@ -66,6 +68,11 @@ Para configurar rutas/puerto usa config.py, no este archivo.
 """
 import os
 import sys
+import contextlib
+try:
+    import fcntl
+except ImportError:   # pragma: no cover
+    fcntl = None
 import json
 import base64
 import re
@@ -1172,19 +1179,95 @@ def almacen_leer_todo():
     return out
 
 
-def almacen_guardar(clave, datos):
-    """Escribe <clave>.json de forma ATÓMICA (tmp + fsync + os.replace): un corte a
-    mitad de escritura nunca deja un JSON a medias. Devuelve True/False."""
+ALMACEN_LOCK = threading.Lock()      # entre HILOS de este proceso
+LAPIDAS_DIAS = 180                   # cuánto se recuerda algo borrado de una lista fusionable
+_CAMPO_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,40}$")
+CANDADO_ESPERA_S = 10                # cuánto se espera al otro proceso antes de rendirse
+
+
+@contextlib.contextmanager
+def candado_almacen(clave):
+    """Deja pasar UNA sola escritura de esta clave a la vez, también entre PROCESOS.
+
+    Un `threading.Lock` solo coordina los hilos de un proceso, y sobre el mismo almacén escriben
+    dos: el que sirve el editor dentro de Qillqa y cualquiera que se levante aparte con el mismo
+    `IDENTIDAD_PERFIL`. Sin candado de archivo, el ciclo leer-fusionar-escribir de uno se intercala
+    con el del otro y el último que cierra gana, con fusión y todo: la escritura del primero
+    responde «ok» y desaparece segundos después.
+
+    El candado va en un archivo APARTE (`<clave>.json.lock`), no en el del almacén, porque la
+    escritura es atómica por `os.replace()` y cambia el inodo: un bloqueo tomado sobre el archivo
+    viejo no protegería al nuevo.
+
+    Si `fcntl` no está (no es Unix) o el candado no se puede tomar, se sigue adelante con el lock
+    de hilos: es mejor escribir con el riesgo de antes que no escribir.
+    """
+    with ALMACEN_LOCK:
+        p = _almacen_path(clave)
+        fd = None
+        if fcntl is not None and p is not None:
+            try:
+                os.makedirs(DIR_ALMACEN, exist_ok=True)
+                fd = os.open(p + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
+                fin = time.time() + CANDADO_ESPERA_S
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError:
+                        if time.time() >= fin:
+                            log.warning("almacén «%s»: otro proceso lo tiene tomado hace %ds; "
+                                        "se escribe igual", clave, CANDADO_ESPERA_S)
+                            break
+                        time.sleep(0.05)
+            except OSError:
+                if fd is not None:
+                    os.close(fd)
+                fd = None
+        try:
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+
+
+
+def _almacen_doc(p):
+    """El archivo de una clave como dict ({clave, datos, guardado[, lapidas, lapidas_capas]}),
+    o {} si no existe o no se puede leer."""
+    try:
+        with open(p, encoding="utf-8") as f:
+            doc = json.load(f)
+        return doc if isinstance(doc, dict) and "datos" in doc else {"datos": doc}
+    except Exception:
+        return {}
+
+
+def almacen_leer(clave):
+    """Datos de UNA clave (o None si no está o no se puede leer)."""
     p = _almacen_path(clave)
-    if p is None:
-        return False
+    if p is None or not os.path.exists(p):
+        return None
+    return _almacen_doc(p).get("datos")
+
+
+def _almacen_escribir(p, clave, datos, lapidas=None, lapidas_capas=None):
+    """Escribe <clave>.json de forma ATÓMICA (tmp + fsync + os.replace): un corte a mitad de
+    escritura nunca deja un JSON a medias. Devuelve True/False."""
     try:
         os.makedirs(DIR_ALMACEN, exist_ok=True)
+        doc = {"clave": clave, "datos": datos,
+               "guardado": datetime.now().isoformat(timespec="seconds")}
+        if lapidas:
+            doc["lapidas"] = lapidas
+        if lapidas_capas:
+            doc["lapidas_capas"] = lapidas_capas
         tmp = p + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"clave": clave, "datos": datos,
-                       "guardado": datetime.now().isoformat(timespec="seconds")},
-                      f, ensure_ascii=False)
+            json.dump(doc, f, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, p)
@@ -1193,13 +1276,479 @@ def almacen_guardar(clave, datos):
         return False
 
 
+def almacen_guardar(clave, datos):
+    """Reemplaza los datos de una clave (conserva sus lápidas). Devuelve True/False."""
+    p = _almacen_path(clave)
+    if p is None:
+        return False
+    with candado_almacen(clave):
+        doc = _almacen_doc(p)
+        return _almacen_escribir(p, clave, datos, doc.get("lapidas"), doc.get("lapidas_capas"))
+
+
+def _num(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _marca(e):
+    """Cuándo cambió por última vez un elemento: su `mod` o su `fecha` (ms del editor), la mayor."""
+    return max(_num(e.get("mod")), _num(e.get("fecha"))) if isinstance(e, dict) else 0.0
+
+
+def fusionar_listas(previa, nueva, por="id", lapidas=None, anidar=None):
+    """Une la lista guardada (`previa`) con la que manda una pestaña (`nueva`), elemento a elemento
+    según el campo `por`.
+
+    - Lo que la pestaña no conocía (está en `previa` y no en `nueva`) se conserva, en su lugar relativo.
+    - De un elemento que está en las dos gana el que cambió después (`_marca`); a igual marca, el de
+      la pestaña. Con `anidar`, en vez de que gane uno entero, los dos se FUSIONAN: `anidar(guardado,
+      entrante)` devuelve el elemento resultante. Es lo que permite que dos personas trabajen en la
+      MISMA edición sin que una se lleve por delante las capas de la otra.
+    - Un elemento con lápida (borrado a la hora `lapidas[id]`) desaparece, salvo que alguien lo
+      cambiara después.
+    - Lo que no tiene `por` no se puede emparejar: queda como lo manda la pestaña.
+    """
+    lapidas = lapidas or {}
+
+    def muerto(e):
+        return str(e[por]) in lapidas and _marca(e) <= _num(lapidas[str(e[por])])
+
+    def clave(e):
+        return str(e[por]) if isinstance(e, dict) and e.get(por) not in (None, "") else None
+
+    guardados = {clave(e): e for e in previa if clave(e) is not None}
+    resultado, ids = [], []
+    for e in nueva:
+        k = clave(e)
+        if k is None:
+            resultado.append(e)
+            ids.append(None)
+            continue
+        if k in ids or muerto(e):
+            continue
+        s = guardados.get(k)
+        if s is None:
+            resultado.append(e)
+        elif anidar is not None:
+            resultado.append(anidar(s, e))
+        else:
+            resultado.append(s if _marca(s) > _marca(e) else e)
+        ids.append(k)
+    cursor = 0
+    for s in previa:
+        k = clave(s)
+        if k is None:
+            continue
+        if k in ids:
+            cursor = ids.index(k) + 1
+            continue
+        if muerto(s):
+            continue
+        resultado.insert(cursor, s)
+        ids.insert(cursor, k)
+        cursor += 1
+    return resultado
+
+
+def _lapidas_validas(lapidas, ahora_ms):
+    """{id: ms} sin las vencidas (más de LAPIDAS_DIAS) ni las mal formadas."""
+    limite = ahora_ms - LAPIDAS_DIAS * 86400 * 1000
+    return {str(k): _num(v) for k, v in (lapidas or {}).items() if _num(v) > limite}
+
+
+# ---------------------------------------------------------------- fusión POR CAPA
+#
+# Fusionar ediciones enteras no basta. Si dos personas tocan la MISMA edición, el de
+# marca mayor se lleva la pieza completa —con las capas del otro dentro—, y el trabajo
+# se pierde aunque la fusión diga «ok». El grano tiene que bajar un nivel: las páginas
+# se emparejan por posición (no tienen id) y, dentro de cada una, las capas por su `id`.
+#
+# Para que BORRAR una capa siga funcionando hace falta distinguir «esta capa no la vi»
+# de «esta capa la borré». Lo dice la pestaña con la BASE de su escritura: los ids de
+# capa que conocía al cargar la edición. Una capa que está en disco, no viene en la
+# escritura y SÍ estaba en la base, se borró a propósito: se quita y queda su lápida.
+# Si no estaba en la base, la pestaña nunca la vio: se conserva.
+
+
+def _ids_de_capas(e):
+    """Los ids de capa que tiene una edición, en todas sus páginas (o un conjunto vacío)."""
+    ids = set()
+    if not isinstance(e, dict):
+        return ids
+    for p in e.get("paginas") or []:
+        if isinstance(p, dict):
+            for o in p.get("objects") or []:
+                if isinstance(o, dict) and o.get("id") not in (None, ""):
+                    ids.add(str(o["id"]))
+    return ids
+
+
+def _base_de(bases, ed_id):
+    """La base declarada para una edición: {"pag": nº de páginas, "capas": {ids}} o None."""
+    b = (bases or {}).get(str(ed_id))
+    if not isinstance(b, dict):
+        return None
+    capas = b.get("capas")
+    if not isinstance(capas, (list, tuple, set)):
+        return None
+    return {"pag": int(_num(b.get("pag"))), "capas": {str(x) for x in capas}}
+
+
+def fusionar_capas(guardadas, entrantes, base_capas, lapidas, ahora, nuevas_lapidas):
+    """Las capas de UNA página, emparejadas por `id`. `base_capas` es el conjunto de ids que la
+    pestaña conocía (None = no lo declaró: entonces no se borra nada por omisión)."""
+    def k(o):
+        return str(o["id"]) if isinstance(o, dict) and o.get("id") not in (None, "") else None
+
+    guardadas = guardadas if isinstance(guardadas, list) else []
+    entrantes = entrantes if isinstance(entrantes, list) else []
+    previas = {k(o): o for o in guardadas if k(o) is not None}
+    vistas, salida, ids = set(), [], []
+    for o in entrantes:
+        i = k(o)
+        if i is None:
+            salida.append(o)
+            ids.append(None)
+            continue
+        if i in vistas:
+            continue
+        vistas.add(i)
+        g = previas.get(i)
+        if i in lapidas and _marca(o) <= _num(lapidas[i]):
+            continue                                   # borrada por otro, y esta no la tocó después
+        salida.append(g if g is not None and _marca(g) > _marca(o) else o)
+        ids.append(i)
+    # las que están en disco y no vinieron: ¿ignorancia o borrado?
+    cursor = 0
+    for g in guardadas:
+        i = k(g)
+        if i is None:
+            continue
+        if i in vistas:
+            # `vistas` incluye las que vinieron y se descartaron por lápida: esas no están
+            # en `ids`, y buscarlas ahí reventaba. Vista es vista: no se vuelve a añadir.
+            if i in ids:
+                cursor = ids.index(i) + 1
+            continue
+        if base_capas is not None and i in base_capas:
+            nuevas_lapidas[i] = ahora                  # la pestaña la conocía y no la mandó: la borró
+            continue
+        if i in lapidas and _marca(g) <= _num(lapidas[i]):
+            continue
+        salida.insert(cursor, g)                       # no la vio: se conserva donde estaba
+        ids.insert(cursor, i)
+        cursor += 1
+    return salida
+
+
+def fusionar_edicion(guardada, entrante, bases, lapidas_capas, ahora):
+    """Une dos versiones de la MISMA edición sin que una pise las capas de la otra.
+    Devuelve (edicion, lapidas_nuevas_de_esta_edicion)."""
+    if not (isinstance(guardada, dict) and isinstance(entrante, dict)):
+        return entrante, {}
+    ed_id = str(entrante.get("id") or guardada.get("id") or "")
+    base = _base_de(bases, ed_id)
+    pg = guardada.get("paginas") if isinstance(guardada.get("paginas"), list) else []
+    pn = entrante.get("paginas") if isinstance(entrante.get("paginas"), list) else []
+    if not pg or not pn:                               # sin páginas que emparejar, gana la marca
+        return (guardada if _marca(guardada) > _marca(entrante) else entrante), {}
+    lapidas = _lapidas_validas((lapidas_capas or {}).get(ed_id), ahora)
+    nuevas = {}
+    # ¿la pestaña borró páginas? solo si declaró cuántas conocía y manda menos
+    borro_paginas = base is not None and base["pag"] and len(pn) < base["pag"] <= len(pg)
+    total = len(pn) if borro_paginas else max(len(pg), len(pn))
+    paginas = []
+    for i in range(total):
+        g = pg[i] if i < len(pg) else None
+        n = pn[i] if i < len(pn) else None
+        if g is None:
+            paginas.append(n)
+            continue
+        if n is None:
+            paginas.append(g)                          # página que la pestaña no conocía
+            continue
+        pag = dict(n)                                  # doc, paleta y demás: los de la pestaña
+        pag["objects"] = fusionar_capas(g.get("objects"), n.get("objects"),
+                                        base["capas"] if base else None, lapidas, ahora, nuevas)
+        paginas.append(pag)
+    # el resto de la ficha (nombre, favorito, pag…) lo decide la marca, como antes
+    ed = dict(entrante if _marca(entrante) >= _marca(guardada) else guardada)
+    ed["paginas"] = paginas
+    ed["pag"] = min(int(_num(ed.get("pag"))), max(0, len(paginas) - 1))
+    return ed, nuevas
+
+
+def almacen_fusionar(clave, datos, por="id", borradas=None, bases=None, capas=True,
+                     capas_borradas=None):
+    """Guarda una LISTA fusionándola con la que ya está en disco (`fusionar_listas`): una pestaña
+    abierta antes de que otra agregara elementos no los borra al guardar.
+
+    `borradas` ({id: ms} o [id, …]) son los elementos que esta pestaña borró: quedan como lápidas
+    para que otra pestaña vieja no los resucite.
+    Dos versiones de la misma edición se fusionan ADEMÁS capa por capa (`fusionar_edicion`), y
+    `bases` dice, por edición, qué capas conocía la pestaña, para poder distinguir una capa
+    borrada de una que nunca vio.
+
+    `capas` viene en True A PROPÓSITO: el fallo que esto arregla es perder trabajo, así que quien
+    se olvide del campo tiene que caer del lado seguro. Con `capas=False` se vuelve al grano
+    grueso —de dos versiones de la misma pieza gana una entera, con las capas de la otra dentro—,
+    que solo se quiere cuando de verdad se pretende reemplazar la edición completa. Para listas
+    que no son ediciones (las fuentes propias, por ejemplo) da igual: `fusionar_edicion` solo baja
+    un nivel cuando los dos lados tienen páginas.
+
+    `capas_borradas` ({capa: ms} o [capa, …]) es el borrado EXPLÍCITO de capas, el mismo campo
+    que entiende el servidor de `ruray`. Sirve para lo mismo que `bases` —que una capa borrada no
+    resucite—, pero dicho a mano en vez de deducido: un guion que no lleva la cuenta de lo que
+    conocía puede borrar igual, y un cliente que hable con los dos servidores manda los dos
+    campos. Se aplica a TODAS las ediciones de la escritura.
+
+    Devuelve (lista fusionada, resumen) o (None, None) si no se pudo escribir."""
+    p = _almacen_path(clave)
+    if p is None or not isinstance(datos, list) or not _CAMPO_RE.match(str(por or "")):
+        return None, None
+    ahora = time.time() * 1000
+    if isinstance(borradas, list):
+        borradas = {str(k): ahora for k in borradas}
+    with candado_almacen(clave):
+        doc = _almacen_doc(p)        # se relee DENTRO del candado: si no, se fusiona sobre lo viejo
+        previa = doc.get("datos") if isinstance(doc.get("datos"), list) else []
+        lapidas = _lapidas_validas(doc.get("lapidas"), ahora)
+        for k, v in _lapidas_validas(borradas if isinstance(borradas, dict) else {}, ahora).items():
+            lapidas[k] = max(v, lapidas.get(k, 0.0))
+        lap_capas = {str(k): _lapidas_validas(v, ahora)
+                     for k, v in (doc.get("lapidas_capas") or {}).items() if isinstance(v, dict)}
+        explicitas = capas_borradas
+        if isinstance(explicitas, list):
+            explicitas = {str(k): ahora for k in explicitas}
+        explicitas = _lapidas_validas(explicitas if isinstance(explicitas, dict) else {}, ahora)
+        if explicitas:
+            # La lápida de una capa vale SOLO donde de verdad se borró. `capas_borradas` viene
+            # plano (el protocolo de ruray no dice de qué edición es cada capa), y aplicarlo a
+            # todas las de la escritura dejaba una lápida por edición para la misma capa: en el
+            # almacén del despacho quedaron 76 para una sola. Lo que marca el borrado es que la
+            # capa ESTUVIERA antes y NO venga ahora; si sigue viniendo, esa edición no la borró,
+            # aunque otra sí. Así, dos ediciones que compartan un id no se arrastran.
+            previas = {str(e["id"]): e for e in previa
+                       if isinstance(e, dict) and e.get("id") not in (None, "")}
+            for e in datos:
+                if not (isinstance(e, dict) and e.get("id") not in (None, "")):
+                    continue
+                eid = str(e["id"])
+                tenia, trae = _ids_de_capas(previas.get(eid)), _ids_de_capas(e)
+                suyas = {k: v for k, v in explicitas.items() if k in tenia and k not in trae}
+                if not suyas:
+                    continue
+                d = lap_capas.setdefault(eid, {})
+                for k, v in suyas.items():
+                    d[k] = max(v, d.get(k, 0.0))
+        resumen = {"por": por, "antes": len(previa), "anidada": bool(capas),
+                   "fusionadas_por_capa": 0, "capas_borradas": 0}
+
+        def anidar(guardada, entrante):
+            ed, nuevas = fusionar_edicion(guardada, entrante, bases, lap_capas, ahora)
+            ed_id = str(entrante.get("id") or guardada.get("id") or "")
+            if nuevas:
+                lap_capas.setdefault(ed_id, {}).update(nuevas)
+                resumen["capas_borradas"] += len(nuevas)
+            resumen["fusionadas_por_capa"] += 1
+            return ed
+
+        fusion = fusionar_listas(previa, datos, por, lapidas, anidar if capas else None)
+        resumen["despues"] = len(fusion)
+        resumen["anadidas"] = max(0, len(fusion) - len(previa))
+        resumen["borradas"] = sorted(lapidas)
+        lap_capas = {k: v for k, v in lap_capas.items() if v}
+        # Si la fusión deja el archivo EXACTAMENTE como está, no se reescribe. El almacén de un
+        # despacho pesa decenas de MB (las fotos viajan incrustadas) y una pestaña puede mandar lo
+        # mismo cada pocos segundos: el 2026-11-30 una segunda pestaña abierta en la laptop del
+        # despacho reescribía 64 MB cada 5 s, y además, al cambiar el mtime, cada consulta de
+        # versión tenía que volver a analizar el archivo entero. La API se comía un núcleo y el
+        # escritorio se arrastraba. Comparar estructuras ya leídas cuesta una fracción de serializar
+        # y escribir 64 MB, y corta en la primera diferencia.
+        if (fusion == previa
+                and lapidas == (doc.get("lapidas") or {})
+                and lap_capas == (doc.get("lapidas_capas") or {})):
+            resumen["sin_cambios"] = True
+            return fusion, resumen
+        if not _almacen_escribir(p, clave, fusion, lapidas, lap_capas):
+            return None, None
+        return fusion, resumen
+
+
+# ------------------------------------------------ ver los cambios de otra persona
+#
+# El almacén de un despacho pesa decenas de MB (las fotos viajan incrustadas en la
+# pieza), así que preguntar «¿cambió algo?» NO puede significar traérselo entero.
+# Tres consultas baratas y un aviso:
+#
+#   /api/almacen-version  ¿cambió? -> {mtime, n, mods:{id: marca}}; se calcula una sola
+#                         vez por cada escritura del archivo y luego sale de la caché.
+#   /api/almacen-indice   la lista SIN las páginas: lo que necesita «Mis ediciones».
+#   /api/almacen-edicion  UNA edición entera: lo único que hay que traerse de verdad.
+#   /api/eventos          lo anterior, empujado (SSE) en cuanto el archivo cambia.
+#
+# Así una pestaña se entera de un cambio ajeno en menos de un segundo y solo descarga
+# la pieza que tiene abierta.
+
+_VERSION_CACHE = {}                  # clave -> (huella_del_archivo, resumen)
+_VERSION_LOCK = threading.Lock()
+
+
+def _huella_archivo(p):
+    """(mtime_ns, tamaño) del archivo, o None si no está. Barato: un solo stat()."""
+    try:
+        st = os.stat(p)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def almacen_version(clave):
+    """Resumen barato del estado de una clave: {mtime, n, mods:{id: marca}}.
+
+    Solo se vuelve a leer el archivo cuando cambia su (mtime, tamaño); entre escrituras,
+    preguntar por la versión no cuesta más que un stat()."""
+    p = _almacen_path(clave)
+    if p is None:
+        return None
+    h = _huella_archivo(p)
+    if h is None:
+        return {"mtime": 0, "n": 0, "mods": {}}
+    with _VERSION_LOCK:
+        guardado = _VERSION_CACHE.get(clave)
+        if guardado and guardado[0] == h:
+            return guardado[1]
+    datos = _almacen_doc(p).get("datos")
+    mods = {}
+    if isinstance(datos, list):
+        for e in datos:
+            if isinstance(e, dict) and e.get("id") not in (None, ""):
+                mods[str(e["id"])] = _marca(e)
+    resumen = {"mtime": h[0] // 1000000, "n": len(datos) if isinstance(datos, list) else 0,
+               "mods": mods}
+    with _VERSION_LOCK:
+        _VERSION_CACHE[clave] = (h, resumen)
+    return resumen
+
+
+def almacen_indice(clave):
+    """La lista sin las páginas: id, nombre, fecha, marca, banderas y cuántas páginas tiene.
+    Es lo que pinta «Mis ediciones», y pesa unos pocos kB en vez de decenas de MB."""
+    datos = almacen_leer(clave)
+    if not isinstance(datos, list):
+        return []
+    fuera = ("paginas",)
+    out = []
+    for e in datos:
+        if not isinstance(e, dict):
+            continue
+        ficha = {k: v for k, v in e.items() if k not in fuera}
+        pags = e.get("paginas")
+        ficha["n_paginas"] = len(pags) if isinstance(pags, list) else 0
+        out.append(ficha)
+    return out
+
+
+def almacen_edicion(clave, ident):
+    """UNA edición entera, por su id (o None). Lo único que una pestaña necesita traerse
+    cuando otra persona toca la pieza que tiene abierta."""
+    datos = almacen_leer(clave)
+    if not isinstance(datos, list):
+        return None
+    for e in datos:
+        if isinstance(e, dict) and str(e.get("id")) == str(ident):
+            return e
+    return None
+
+
+def almacen_post(cuerpo):
+    """Guarda estado durable del editor. Acepta:
+      {clave, datos}                   -> guarda una clave (reemplaza su contenido)
+      {claves:{clave:datos,..}}        -> guarda varias de una vez (flush al cerrar)
+      {clave, borrar:true}             -> elimina una clave
+      + fusion:{clave:{por, borradas, capas, base, capas_borradas}}
+                                       -> esas claves (listas) se FUSIONAN con lo guardado en
+                                          vez de reemplazarlo. Con {clave, datos}, `fusion` es
+                                          {por, borradas, capas, base} directo.
+
+    Por qué hace falta la fusión: el editor reescribe la lista ENTERA desde cualquier pestaña,
+    así que una pestaña abierta hace rato borraría, al autoguardar, todo lo que otra agregó
+    mientras tanto. Con `capas:true` la fusión baja un nivel más y une también las CAPAS dentro
+    de una misma edición, que es donde se perdía el trabajo cuando dos personas editan la misma
+    pieza. `base` dice, por edición, qué capas conocía la pestaña, para saber si una capa que no
+    viene es una que borró o una que nunca vio. Contrato completo: servidor/README.md.
+
+    Responde 500 si ALGO no se pudo escribir: el editor nunca da por guardado lo que no llegó al
+    disco (así no reemplaza en silencio lo nuevo por lo viejo). Lo fusionado vuelve en
+    `fusionadas` para que la pestaña se ponga al día en vez de insistir con su copia vieja."""
+    # en ruray el cuerpo ya viene leído por quien llama (es una función, no un método del Handler)
+    if not isinstance(cuerpo, dict):
+        return ({"ok": False, "error": "Datos inválidos: se esperaba un objeto"}, 400)
+    if cuerpo.get("borrar") and "clave" in cuerpo:
+        ok = almacen_borrar(cuerpo.get("clave"))
+        return ({"ok": ok, "borrada": cuerpo.get("clave")}, 200 if ok else 500)
+    fusion = cuerpo.get("fusion") if isinstance(cuerpo.get("fusion"), dict) else {}
+    if isinstance(cuerpo.get("claves"), dict):
+        pares = cuerpo["claves"]
+    elif "clave" in cuerpo:
+        pares = {cuerpo.get("clave"): cuerpo.get("datos")}
+        if fusion and "por" in fusion:
+            fusion = {cuerpo.get("clave"): fusion}
+    else:
+        return ({"ok": False, "error": "Falta 'clave' o 'claves'"}, 400)
+    guardadas, fallidas, fusionadas, resumenes = [], [], {}, {}
+    for clave, datos in pares.items():
+        regla = fusion.get(clave) if isinstance(clave, str) else None
+        # La condición es un DESPACHO, no una validación: con regla y lista se fusiona; cualquier otra cosa
+        # (un número, un objeto, `None` para vaciar la clave) se guarda tal cual por el camino de siempre.
+        # Así lo dijo el 2026-11-21 y así lo hace el cliente, que solo adjunta la regla si los datos son un
+        # array (`(k in FUSION) && Array.isArray(payload[k])`, awana/paginas/editor.html). El 2026-11-29 se
+        # sacó `isinstance(datos, list)` del `if` para hacer sitio a la fusión por capa y quedó como error
+        # duro: devolvía 400 y cortaba el lote entero, así que las demás claves del mismo POST no se
+        # guardaban y el editor, que nunca da por guardado lo que no llegó al disco, reintentaba sin fin.
+        if isinstance(regla, dict) and isinstance(datos, list):
+            if _almacen_path(clave) is None:
+                return ({"ok": False, "error": "clave no válida: %s" % clave}, 400)
+            r, resumen = almacen_fusionar(clave, datos, regla.get("por") or "id",
+                                          regla.get("borradas"), regla.get("base"),
+                                          regla.get("capas", True),
+                                          regla.get("capas_borradas"))
+            ok = r is not None
+            if ok:
+                fusionadas[clave] = r
+                resumenes[clave] = resumen
+        else:
+            ok = almacen_guardar(clave, datos)
+        (guardadas if ok else fallidas).append(clave)
+    if fallidas:
+        return ({"ok": False, "guardadas": guardadas, "fallidas": fallidas,
+                           "error": "No se pudo guardar: %s"
+                           % ", ".join(map(str, fallidas))}, 500)
+    respuesta = {"ok": True, "guardadas": guardadas}
+    if fusionadas:
+        respuesta["fusionadas"] = fusionadas
+        respuesta["fusion"] = resumenes
+    return respuesta, 200
+
+
 def almacen_borrar(clave):
+    """Borra una clave y, con ella, su archivo de candado: el `.lock` vive al lado (la escritura es
+    atómica y cambia el inodo, así que no puede ir sobre el propio archivo) y no debe quedarse
+    huérfano ni aparecer como si fuera otra clave del almacén."""
     p = _almacen_path(clave)
     if p and os.path.exists(p):
         try:
             os.remove(p)
         except OSError:
             return False
+    if p:
+        try:
+            os.remove(p + ".lock")
+        except OSError:
+            pass
     return True
 
 
@@ -1436,6 +1985,32 @@ class Handler(BaseHTTPRequestHandler):
         if ruta == "/api/almacen":
             # Todo el estado durable del editor en una sola lectura (arranque).
             return self._json({"ok": True, "claves": almacen_leer_todo()})
+        if ruta == "/api/almacen-version":
+            # ¿cambió algo? Un stat() entre escrituras: se puede preguntar a menudo.
+            clave = (consulta.get("clave") or [""])[0]
+            v = almacen_version(clave)
+            if v is None:
+                return self._json({"ok": False, "error": "clave no válida"}, 400)
+            return self._json({"ok": True, "clave": clave, **v})
+        if ruta == "/api/almacen-indice":
+            # la lista SIN las páginas: unos kB en vez de decenas de MB.
+            clave = (consulta.get("clave") or [""])[0]
+            if _almacen_path(clave) is None:
+                return self._json({"ok": False, "error": "clave no válida"}, 400)
+            return self._json({"ok": True, "clave": clave, "ediciones": almacen_indice(clave)})
+        if ruta == "/api/almacen-edicion":
+            # UNA edición entera: lo único que hay que traerse cuando otra persona
+            # toca la pieza que esta pestaña tiene abierta.
+            clave = (consulta.get("clave") or [""])[0]
+            ident = (consulta.get("id") or [""])[0]
+            if _almacen_path(clave) is None:
+                return self._json({"ok": False, "error": "clave no válida"}, 400)
+            e = almacen_edicion(clave, ident)
+            if e is None:
+                return self._json({"ok": False, "error": "no está esa edición"}, 404)
+            return self._json({"ok": True, "clave": clave, "edicion": e})
+        if ruta == "/api/eventos":
+            return self._eventos((consulta.get("clave") or [""])[0])
         if ruta == "/api/proyectos-media":
             items = []
             if os.path.isdir(DIR_PROYECTOS):
@@ -1732,35 +2307,74 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": "No se pudo guardar: %s" % e}, 500)
         return self._json({"ok": True, "nombre": nombre})
 
+    # -- cambios en vivo ---------------------------------------------------
+    #
+    # Una pestaña no debería enterarse de lo que hizo otra persona solo al recargar.
+    # `/api/eventos` deja la conexión abierta y manda un aviso en cuanto cambia el
+    # archivo de la clave (SSE, `text/event-stream`). El aviso es BARATO: solo dice
+    # qué cambió ({mtime, n, mods}); la pestaña decide si se trae algo y qué.
+    #
+    # Por qué SSE y además `/api/almacen-version`: detrás de un proxy (el estudio se
+    # publica en /estudio/) un `text/event-stream` puede quedarse en el búfer y no
+    # llegar nunca. Por eso van latidos cada LATIDO_S segundos: si el cliente no ve
+    # ninguno, sabe que el canal no sirve y se pasa a preguntar por la versión cada
+    # pocos segundos, que funciona en cualquier sitio. Un solo contrato, dos caminos.
+    EVENTOS_MAX = 24          # conexiones abiertas a la vez (una por pestaña; un hilo cada una)
+    EVENTOS_VIDA_S = 600      # se cierra sola cada 10 min; EventSource reconecta solo
+    LATIDO_S = 10
+    _eventos_n = 0
+    _eventos_lock = threading.Lock()
+
+    def _eventos(self, clave):
+        if _almacen_path(clave) is None:
+            return self._json({"ok": False, "error": "clave no válida"}, 400)
+        with Handler._eventos_lock:
+            if Handler._eventos_n >= Handler.EVENTOS_MAX:
+                # mejor decirlo que dejar al cliente esperando: se pasará a preguntar
+                # por la versión, que no cuesta un hilo.
+                return self._json({"ok": False, "error": "demasiadas conexiones de eventos"}, 503)
+            Handler._eventos_n += 1
+        try:
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")   # que el proxy no lo retenga
+            self.end_headers()
+            p = _almacen_path(clave)
+            previo, ultimo_latido, fin = None, 0.0, time.time() + Handler.EVENTOS_VIDA_S
+            primero = True
+            while time.time() < fin:
+                h = _huella_archivo(p)
+                ahora = time.time()
+                if primero or h != previo:
+                    v = almacen_version(clave) or {}
+                    self.wfile.write(("event: almacen\ndata: %s\n\n" % json.dumps(
+                        {"clave": clave, **v}, ensure_ascii=False)).encode("utf-8"))
+                    self.wfile.flush()
+                    previo, ultimo_latido, primero = h, ahora, False
+                elif ahora - ultimo_latido >= Handler.LATIDO_S:
+                    # como EVENTO, no como comentario: EventSource no entrega los comentarios,
+                    # y el cliente necesita VER el latido para saber que el canal llega
+                    self.wfile.write(b"event: latido\ndata: {}\n\n")
+                    self.wfile.flush()
+                    ultimo_latido = ahora
+                time.sleep(0.5)
+        except (BrokenPipeError, ConnectionResetError, OSError, ValueError):
+            pass                                            # la pestaña se fue: nada que hacer
+        finally:
+            with Handler._eventos_lock:
+                Handler._eventos_n -= 1
+
     def _post_almacen(self):
-        """Guarda estado durable del editor. Acepta:
-          {clave, datos}            -> guarda una clave
-          {claves:{clave:datos,..}} -> guarda varias de una vez (flush al cerrar)
-          {clave, borrar:true}      -> elimina una clave
-        Responde 500 si ALGO no se pudo escribir: el editor nunca da por guardado
-        lo que no llegó al disco (así no reemplaza en silencio lo nuevo por lo viejo)."""
+        """Guarda estado durable del editor (`almacen_post`: una clave, varias, borrar o fusionar listas)."""
         try:
             cuerpo = self._leer_cuerpo_json()
         except Exception as e:
             return self._json({"ok": False, "error": "Datos inválidos: %s" % e}, 400)
-        if cuerpo.get("borrar") and "clave" in cuerpo:
-            ok = almacen_borrar(cuerpo.get("clave"))
-            return self._json({"ok": ok, "borrada": cuerpo.get("clave")},
-                              200 if ok else 500)
-        if isinstance(cuerpo.get("claves"), dict):
-            pares = cuerpo["claves"]
-        elif "clave" in cuerpo:
-            pares = {cuerpo.get("clave"): cuerpo.get("datos")}
-        else:
-            return self._json({"ok": False, "error": "Falta 'clave' o 'claves'"}, 400)
-        guardadas, fallidas = [], []
-        for clave, datos in pares.items():
-            (guardadas if almacen_guardar(clave, datos) else fallidas).append(clave)
-        if fallidas:
-            return self._json({"ok": False, "guardadas": guardadas, "fallidas": fallidas,
-                               "error": "No se pudo guardar: %s"
-                               % ", ".join(map(str, fallidas))}, 500)
-        return self._json({"ok": True, "guardadas": guardadas})
+        datos, codigo = almacen_post(cuerpo)
+        return self._json(datos, codigo)
 
     def _post_analizar_foto(self):
         """Analiza la calidad de una foto ({origen} o {dataURL}) → JSON con el

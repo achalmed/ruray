@@ -11,7 +11,8 @@ Convierte un LOTE de cortes (YAML o JSON, fuera de este repo) en vídeos para re
 
 Todo color sale de tokens/colors.json, toda tipografía de tokens/typography.json y las
 zonas seguras de tokens/layout.json: aquí no hay ningún HEX ni ningún nombre de un cliente.
-Los textos (programa, emisora, quién habla) los pone el lote.
+Los textos (programa, emisora, quién habla) los pone el lote. El retrato del audiograma, también; con
+`imagen: perfil` sale del perfil de marca (IDENTIDAD_PERFIL), así ningún lote cita la ruta del titular a mano.
 
 Uso:
   shorts.py subtitular <lote.yml> [--id E1-1 ...] [--modelo small]
@@ -44,6 +45,23 @@ RAIZ = str(nucleo.RAIZ)
 TOKENS = os.path.join(os.environ.get("UNANCHA_DIR") or RAIZ, "tokens")
 
 W, H = 1080, 1920
+
+# El retrato del titular en el perfil de marca: la convención de Unancha (perfil.ejemplo/README.md, `retratos/`),
+# junto al perfil.json al que apunta IDENTIDAD_PERFIL.
+RETRATO_DEL_PERFIL = os.path.join("retratos", "recorte-titular.png")
+
+
+def retrato_del_perfil():
+    """La ruta del retrato del titular según el perfil de marca, o None si no hay IDENTIDAD_PERFIL.
+
+    IDENTIDAD_PERFIL apunta al perfil.json (o, por comodidad, a su carpeta); el retrato vive a su lado.
+    """
+    perfil = os.environ.get("IDENTIDAD_PERFIL", "").strip()
+    if not perfil:
+        return None
+    perfil = os.path.abspath(os.path.expanduser(perfil))
+    carpeta = perfil if os.path.isdir(perfil) else os.path.dirname(perfil)
+    return os.path.join(carpeta, RETRATO_DEL_PERFIL)
 
 
 # ------------------------------------------------------------------ tokens
@@ -135,7 +153,16 @@ def leer_lote(ruta):
     def ruta_de(v):
         if not v:
             return None
-        return os.path.normpath(os.path.join(base, os.path.expanduser(str(v))))
+        if str(v).strip() == "perfil":          # el retrato del titular, del perfil de marca
+            r = retrato_del_perfil()
+            if not r:
+                nucleo.abortar(log, "«imagen: perfil» necesita IDENTIDAD_PERFIL (la ruta del perfil.json de la marca)")
+            return r
+        # Los lotes citan el almacén de vídeo por variable ($VIDEOS_DIR/…, normativa 8.9): se expande del entorno.
+        texto = os.path.expandvars(os.path.expanduser(str(v)))
+        if "$" in texto:
+            nucleo.abortar(log, "«%s» cita una variable que no está en el entorno" % v)
+        return os.path.normpath(os.path.join(base, texto))
 
     lote["_base"] = base
     lote["_salida"] = ruta_de(lote.get("salida") or "cortes")
@@ -428,7 +455,8 @@ def comando_render(m, lote, corte, red, ajustes, ass, salida, muestra):
     else:
         img = corte["_imagen"]
         if not img or not os.path.exists(img):
-            raise SystemExit("corte %s: el audiograma necesita «imagen»" % corte["id"])
+            raise SystemExit("corte %s: el audiograma necesita «imagen» (una ruta o «perfil»)%s" % (
+                corte["id"], ", y no existe %s" % img if img else ""))
         ent += ["-loop", "1", "-t", "%.3f" % dur, "-i", img]
         alto_img = g["medio_h"]
         filtros.append("[1:v]scale=-2:%d,format=rgba[foto]" % alto_img)
@@ -452,6 +480,21 @@ def comando_render(m, lote, corte, red, ajustes, ass, salida, muestra):
              "-t", "%.3f" % dur, "-movflags", "+faststart", salida])
 
 
+def preparar_render(m, lote, corte, red, ajustes, muestra=None, limpio=False):
+    """Lo que hace falta para componer un corte, sin escribir nada: {salida, ass, cmd, dur, palabras, borrador}. Lo usan
+    `render` y los reels del editor de videos (Kuyuy), que escriben el ASS con `escribir_ass` y corren `cmd`."""
+    borrador = corte.get("estado") != "publicable"
+    # Un corte no publicable no lleva marca en la imagen (se revisa en grupo): lo delata el nombre.
+    base = (nombre_base(lote, corte) + "-" + red + ("-muestra" if muestra else "") + ("-limpio" if limpio else "")
+            + ("-por-verificar" if borrador else ""))
+    salida = os.path.join(lote["_salida"], base + ".mp4")
+    ass = os.path.join(lote["_salida"], base + ".ass")
+    return {"salida": salida, "ass": ass, "borrador": borrador,
+            "dur": min(corte["_dur"], muestra) if muestra else corte["_dur"],
+            "palabras": None if limpio else cargar_palabras(lote, corte),
+            "cmd": comando_render(m, lote, corte, red, ajustes, ass, salida, muestra)}
+
+
 def render(lote, cortes, red, muestra, incluir_verificar, dry, limpio=False):
     _requiere("ffmpeg")
     m = Marca()
@@ -468,22 +511,16 @@ def render(lote, cortes, red, muestra, incluir_verificar, dry, limpio=False):
                   % (c["id"], c.get("estado")))
             continue
         aviso = "  ⚠ %ds supera el máximo de %s (%ds)" % (c["_dur"], red, limite) if c["_dur"] > limite else ""
-        # Un corte no publicable no lleva marca en la imagen (se revisa en grupo): lo delata el nombre.
-        base = (nombre_base(lote, c) + "-" + red + ("-muestra" if muestra else "") + ("-limpio" if limpio else "")
-                + ("-por-verificar" if borrador else ""))
-        salida = os.path.join(lote["_salida"], base + ".mp4")
-        palabras = None if limpio else cargar_palabras(lote, c)
+        p = preparar_render(m, lote, c, red, ajustes, muestra, limpio)
         print("· %s  %s  %s–%s (%s)%s%s  → %s" % (
             c["id"], c.get("formato", "audiograma"), c["entra"], c["sale"], s_a_tc(c["_dur"]),
-            "  sin subtítulos (versión limpia)" if limpio else ("" if palabras else "  sin subtítulos (falta «subtitular»)"),
-            aviso, os.path.basename(salida)))
-        ass = os.path.join(lote["_salida"], base + ".ass")
-        dur = min(c["_dur"], muestra) if muestra else c["_dur"]
-        cmd = comando_render(m, lote, c, red, ajustes, ass, salida, muestra)
+            "  sin subtítulos (versión limpia)" if limpio else ("" if p["palabras"] else "  sin subtítulos (falta «subtitular»)"),
+            aviso, os.path.basename(p["salida"])))
+        cmd = p["cmd"]
         if dry:
             print("  " + " ".join("'%s'" % x if (" " in x or ";" in x) else x for x in cmd))
             continue
-        escribir_ass(ass, m, lote, c, palabras, c.get("formato", "audiograma"), dur)
+        escribir_ass(p["ass"], m, lote, c, p["palabras"], c.get("formato", "audiograma"), p["dur"])
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
             nucleo.abortar(log, "ffmpeg falló en %s:\n%s" % (c["id"], (r.stderr or "").strip()[-800:]))
@@ -742,6 +779,8 @@ def kdenlive(lote, cortes, red, incluir_verificar, dry):
 
 def plan(lote, cortes_todos):
     print("lote: %s · salida: %s" % (lote.get("episodio"), lote["_salida"]))
+    if lote.get("_imagen"):
+        print("imagen: %s%s" % (lote["_imagen"], "" if os.path.exists(lote["_imagen"]) else " (no existe)"))
     for c in cortes_todos:
         print("  %-6s %-11s %-12s %s–%s (%s)  %s" % (
             c["id"], c.get("formato", "audiograma"), c.get("estado", "?"), c["entra"], c["sale"],

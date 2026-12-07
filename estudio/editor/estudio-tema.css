@@ -22,13 +22,15 @@
      forma         radio-sm 4px · radio 6px · radio-redondo; esp-05…esp-6 (2–32px); sombra-menu, sombra-modal,
                    sombra-lienzo; foco (anillo)
      tipografía    fuente (la de la interfaz de Qillqa, sin descargas) · fuente-mono · fs-xs 11 · fs-sm 12 ·
-                   fs-base 13 · fs-md 14 · fs-lg 16 · peso-medio · peso-fuerte
+                   fs-base 13 · fs-md 14 · fs-lg 16 · peso-medio 400 · peso-fuerte 600 (la escala de Qillqa:
+                   11, 12, 13, 14, 16, 20 y 24 px; pesos 400, 600 y 700)
      medidas       alto-cabecera 44 · alto-estado 26 · alto-control 28 · alto-control-sm 24 · ancho-riel 48 ·
                    ancho-panel-izq 280 · ancho-panel-der 288 · alto-pista 44 · ancho-cabeza-pista 168
      lienzo        damero-a, damero-b, damero-tam (fondo de transparencia sutil)
 
    COMPONENTES (.est-…; un modificador = .on, [aria-pressed=true] o :disabled)
-     .est-cabecera (+ __titulo, __sub)        barra superior grafito, calma (va bajo la barra vino de Qillqa)
+     .est-cabecera (+ __titulo, __sub)        barra superior, calma (va bajo la franja del anfitrión; dentro de él, sin
+                                              título: ver estudio-anfitrion.js)
      .est-sep · .est-grupo · .est-empuje      separador vertical, grupo de herramientas, empuje flexible
      .est-boton (+ --primario, --fantasma, --icono, --sm)   botón de herramienta; .ico dentro
      .ico (+ --sm, --lg)                       ícono SVG en línea de estudio-iconos.js (currentColor)
@@ -151,7 +153,7 @@
   --est-fuente:"Segoe UI","Helvetica Neue",Arial,sans-serif;
   --est-fuente-mono:"Cascadia Mono","DejaVu Sans Mono",Menlo,Consolas,monospace;
   --est-fs-xs:11px; --est-fs-sm:12px; --est-fs-base:13px; --est-fs-md:14px; --est-fs-lg:16px;
-  --est-peso-medio:500; --est-peso-fuerte:600;
+  --est-peso-medio:400; --est-peso-fuerte:600;
 
   /* ---- medidas ---- */
   --est-alto-cabecera:44px;
@@ -172,9 +174,15 @@
 
 /* =============================== base =============================== */
 html,body{background:var(--est-sup-1); color:var(--est-texto);}
+/* Sin «barrita de escribir» donde no se escribe (2026-11-24): con la navegación con cursor del navegador (F7) salía en todo el
+   cromo. Vuelve en los campos; :where deja que el cursor propio de un editor (#txtedit) mande. */
+body{caret-color:transparent;}
+:where(input,textarea,[contenteditable]:not([contenteditable="false"])){caret-color:auto;}
 body{font-family:var(--est-fuente); font-size:var(--est-fs-base); line-height:1.45;
   -webkit-font-smoothing:antialiased; -moz-osx-font-smoothing:grayscale;}
 ::selection{background:var(--est-acento-suave); color:var(--est-texto);}
+/* <small> del navegador es «smaller» (13 → 10,83 px): fuera de la escala; va al paso más chico (2026-11-14). */
+small{font-size:var(--est-fs-xs);}
 :focus-visible{outline:2px solid var(--est-acento-linea); outline-offset:1px;}
 button:focus:not(:focus-visible){outline:none;}
 
@@ -258,6 +266,16 @@ input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:var(--est-foco)
   color:var(--est-texto); white-space:nowrap; padding-right:var(--est-esp-2);}
 .est-cabecera__titulo::before{content:""; width:8px; height:8px; border-radius:50%; background:var(--est-acento-linea); flex:none;}
 .est-cabecera__sub{font-weight:400; font-size:var(--est-fs-sm); color:var(--est-texto-3);}
+/* Dentro de un anfitrión (estudio-anfitrion.js marca <html data-anfitrion>): su franja ya dice qué editor es, así que la
+   cabecera queda con las herramientas; de un título solo sobrevive el nombre del proyecto (--proyecto). */
+html[data-anfitrion] .est-cabecera__titulo:not(.est-cabecera__titulo--proyecto),
+html[data-anfitrion] .est-cabecera__titulo:not(.est-cabecera__titulo--proyecto) + .est-sep,
+html[data-anfitrion] .est-cabecera__nombre{display:none;}
+html[data-anfitrion] .est-cabecera__titulo::before{display:none;}
+/* Sus avisos van al aviso breve del anfitrión (estudio-anfitrion.js): la caja propia no se muestra; el aviso del arranque,
+   que sale antes del cambio, no hace falta. */
+html[data-anfitrion] #toast{display:none !important;}
+html[data-anfitrion] .est-cabecera__titulo--proyecto .est-cabecera__sub{color:var(--est-texto-2); font-size:var(--est-fs-base);}
 .est-sep{width:1px; height:20px; background:var(--est-borde-control); margin:0 var(--est-esp-1); flex:none;}
 .est-grupo{display:flex; align-items:center; gap:2px;}
 .est-empuje{flex:1;}
@@ -300,7 +318,7 @@ input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:var(--est-foco)
 /* ============================ segmentado ============================ */
 .est-segmentado{display:inline-flex; padding:2px; gap:2px; background:var(--est-sup-1);
   border:1px solid var(--est-borde-control); border-radius:var(--est-radio);}
-.est-segmentado>button{flex:1; height:22px; padding:0 8px; border:none; border-radius:var(--est-radio-sm);
+.est-segmentado>button{flex:1; height:24px; padding:0 8px; border:none; border-radius:var(--est-radio-sm);
   background:transparent; color:var(--est-texto-3); font:var(--est-peso-medio) var(--est-fs-sm)/1 var(--est-fuente); cursor:pointer;}
 .est-segmentado>button:hover{color:var(--est-texto);}
 .est-segmentado>button.on{background:var(--est-sup-activo); color:var(--est-texto);}
@@ -320,13 +338,13 @@ input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:var(--est-foco)
 .est-menu__sep{height:1px; margin:4px 2px; background:var(--est-borde-control);}
 
 /* ======================= chips, insignias, notas ======================= */
-.est-chip{display:inline-flex; align-items:center; gap:4px; height:22px; padding:0 9px; border-radius:var(--est-radio-redondo);
+.est-chip{display:inline-flex; align-items:center; gap:4px; height:24px; padding:0 9px; border-radius:var(--est-radio-redondo);
   background:var(--est-sup-4); border:1px solid var(--est-borde-control); color:var(--est-texto-2);
   font:var(--est-peso-medio) var(--est-fs-xs)/1 var(--est-fuente); cursor:pointer; white-space:nowrap;}
 .est-chip:hover{color:var(--est-texto); border-color:var(--est-borde-fuerte);}
 .est-chip.on{background:var(--est-acento); border-color:transparent; color:var(--est-texto-sobre-acento);}
 .est-insignia{display:inline-flex; align-items:center; height:16px; padding:0 6px; border-radius:var(--est-radio-redondo);
-  background:var(--est-sup-4); color:var(--est-texto-2); font:var(--est-peso-fuerte) 10px/1 var(--est-fuente);
+  background:var(--est-sup-4); color:var(--est-texto-2); font:var(--est-peso-fuerte) var(--est-fs-xs)/1 var(--est-fuente);
   font-variant-numeric:tabular-nums;}
 .est-nota{font-size:var(--est-fs-xs); line-height:1.5; color:var(--est-texto-3);}
 .est-caja-aviso,.est-caja-exito{display:flex; gap:8px; align-items:flex-start; padding:8px 10px; border-radius:var(--est-radio);
@@ -361,7 +379,7 @@ input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:var(--est-foco)
 /* =========================== línea de tiempo =========================== */
 .est-linea-tiempo{display:flex; flex-direction:column; background:var(--est-sup-2); border-top:1px solid var(--est-borde); min-height:0;}
 .est-regla-tiempo{height:22px; margin-left:var(--est-ancho-cabeza-pista); position:relative; border-bottom:1px solid var(--est-borde);
-  color:var(--est-texto-3); font:10px/22px var(--est-fuente); font-variant-numeric:tabular-nums;
+  color:var(--est-texto-3); font:var(--est-fs-xs)/22px var(--est-fuente); font-variant-numeric:tabular-nums;
   background-image:linear-gradient(to right,var(--est-borde-fuerte) 1px,transparent 1px); background-size:var(--est-paso-regla,50px) 6px;
   background-repeat:repeat-x; background-position:0 100%;}
 .est-pista{display:flex; height:var(--est-alto-pista); border-bottom:1px solid var(--est-borde);}
